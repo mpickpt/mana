@@ -185,6 +185,18 @@ communicator does not free the real communicator at once. It starts an
 frees the real communicator while another member can still use it in the
 drain.
 
+### MPI_Finalize
+
+A rank that has called `MPI_Finalize` cannot take part in a checkpoint.
+Therefore, `MPI_Finalize` waits while a checkpoint is pending. However, a
+checkpoint can start after a rank has called `MPI_Finalize`, or after it has
+exited. When the ranks share their sequence numbers, each rank that has not
+called `MPI_Finalize` counts itself in the KVDB. An exited rank does not count
+itself, and DMTCP's barrier does not wait for it. If the count is smaller than
+the number of ranks, all ranks give up the checkpoint, and the application
+runs to its end. DMTCP cannot cancel a checkpoint, so the checkpoint threads
+wait until their processes exit.
+
 ## The P2P drain
 
 After the collective drain, MANA drains the point-to-point messages. The code

@@ -86,6 +86,8 @@ static int threads_waiting;
 static int threads_waiting_in_mpi;
 // Counts the returns from those calls and from collective calls.
 static unsigned long mpi_wait_returns;
+// True once an application thread of this process has begun MPI_Finalize.
+static bool finalize_begun;
 
 // A communicator that this process freed.  Its real free waits for its
 // MPI_Comm_free barrier: an MPI_Ibarrier that each member starts on the
@@ -256,6 +258,7 @@ begin_finalize()
     pthread_mutex_lock(&seq_num_lock);
   }
   end_wait_in_mpi();
+  finalize_begun = true;
   // The lower half is open while no checkpoint is pending, so this entry does
   // not wait.
   LOWER_HALF_DISABLE_CKPT();
@@ -453,15 +456,34 @@ ckpt_kvdb_name(char *buf, size_t size, const char *what)
   ASSERT(n > 0 && n < 64 && (size_t)n < size, "KVDB name too long: {}", buf);
 }
 
-void
-share_seq_nums()
+// Shares the sequence numbers.  Returns the number of ranks that can take part
+// in the checkpoint: a rank that has begun MPI_Finalize cannot.  A rank that
+// has exited after MPI_Finalize is not counted either, since DMTCP's barrier
+// waits only for the processes that remain.  'first' is an OUT parameter: it
+// is true on the first rank counted.
+static int64_t
+share_seq_nums(bool *first)
 {
   char db[64] = { 0 };
+  char ranks_id[64] = { 0 };
   ckpt_kvdb_name(db, sizeof(db), "comm-seq-max");
+  ckpt_kvdb_name(ranks_id, sizeof(ranks_id), "CKPT-RANKS");
 
   upload_seq_num(db);
+  int64_t before = -1;
+  if (!finalize_begun) {
+    ASSERT(dmtcp::kvdb::request64(KVDBRequest::INCRBY, ranks_id, "ranks", 1,
+                                  &before) == KVDBResponse::SUCCESS,
+           "db={}", ranks_id);
+  }
+  *first = before == 0;
   dmtcp_global_barrier("MANA-SHARE-SEQ-NUM");
   download_targets(db);
+  int64_t ranks = 0;
+  KVDBResponse rc = dmtcp::kvdb::get64(ranks_id, "ranks", &ranks);
+  ASSERT(rc == KVDBResponse::SUCCESS || rc == KVDBResponse::KEY_NOT_FOUND,
+         "db={} rc={}", ranks_id, rc);
+  return ranks;
 }
 
 // Runs the rounds of the drain until every process has reached its targets,
@@ -617,19 +639,36 @@ run_drain_rounds()
   }
 }
 
-void
+bool
 drain_mpi_collective()
 {
+  bool first;
   // Publish our seq_num to kvdb.
   pthread_mutex_lock(&seq_num_lock);
   ckpt_pending = true;
   raised_clocks.clear();
   added_clock = false;
   __atomic_store_n(&has_pass, false, __ATOMIC_RELAXED);
-  share_seq_nums();
+  int64_t ranks = share_seq_nums(&first);
+  // A rank that has begun MPI_Finalize cannot take part in the checkpoint.
+  // After the barrier of share_seq_nums(), no rank can begin it.  So all ranks
+  // see the same count.
+  bool all_ranks = ranks == g_world_size;
+  if (!all_ranks) {
+    ckpt_pending = false;
+  }
   pthread_mutex_unlock(&seq_num_lock);
 
+  if (!all_ranks) {
+    if (first) {
+      fprintf(stderr, "MANA: a rank has called MPI_Finalize or exited, so "
+              "this checkpoint cannot be taken.  The job continues without "
+              "it.\n");
+    }
+    return false;
+  }
   run_drain_rounds();
+  return true;
 }
 
 // Completes the pending non-blocking collectives with MPI_Test.  Call it

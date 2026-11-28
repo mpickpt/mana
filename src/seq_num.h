@@ -27,16 +27,18 @@ void commit_finish(MPI_Comm comm);
 // outside MPI, and whether such a call returned since the previous round.
 void begin_wait_in_mpi();
 void end_wait_in_mpi();
-// Waits while a checkpoint is pending.  Then it enters the lower half
-// (LOWER_HALF_DISABLE_CKPT()) for MPI_Finalize.  A drain cannot start in
-// between.
+// Waits while a checkpoint is pending.  Then it records that this process has
+// begun MPI_Finalize, and enters the lower half (LOWER_HALF_DISABLE_CKPT()).  A
+// drain cannot start in between.
 void begin_finalize();
 
-void drain_mpi_collective();
+// Drains the collective calls.  Returns false, without a drain, if a rank has
+// begun MPI_Finalize or has exited: the checkpoint cannot be taken.  The
+// application threads then run on.
+bool drain_mpi_collective();
 void ckpt_kvdb_name(char *buf, size_t size, const char *what);
 void complete_pending_nonblocking_collectives();
 int test_pending_nonblocking_collectives();
-void share_seq_nums();
 int check_seq_nums();
 void print_seq_nums();
 void seq_num_init();
