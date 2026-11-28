@@ -16,15 +16,20 @@ extern MPI_Comm g_world_comm;
 
 // The main functions of the sequence number algorithm for MPI collectives
 void commit_begin(MPI_Comm comm);
-// Waits while a drain attempt runs and this process has reached all its
-// targets.  Then it enters a critical section.  If 'counted' is true, it also
-// counts a call on the clock of 'comm'.
+// Waits while a drain runs, this process has reached all its targets, and it
+// holds no pass.  Then it enters a critical section, and uses up the pass.  If
+// 'counted' is true, it also counts a call on the clock of 'comm'.
 void begin_critical_section(MPI_Comm comm, bool counted);
 void commit_finish(MPI_Comm comm);
+// Mark that the calling application thread begins or ends a wait in a
+// blocking point-to-point call, MPI_Wait, MPI_Waitany or MPI_Probe.  A drain
+// round reports whether an application thread runs outside MPI, and whether
+// such a call returned since the previous round.
+void begin_wait_in_mpi();
+void end_wait_in_mpi();
 
 void drain_mpi_collective();
-void ckpt_kvdb_name(char *buf, size_t size, const char *what,
-                    int attempt = -1);
+void ckpt_kvdb_name(char *buf, size_t size, const char *what);
 void complete_pending_nonblocking_collectives();
 int test_pending_nonblocking_collectives();
 void share_seq_nums();
