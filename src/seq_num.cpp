@@ -1,11 +1,13 @@
 #include <mpi.h>
 
+#include <algorithm>
 #include <map>
 #include <unordered_set>
 #include <vector>
 #include <string.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <time.h>
 
 #include "dmtcp.h"
 #include "dmtcp_assert.h"
@@ -21,7 +23,32 @@ using dmtcp::kvdb::KVDBResponse;
 
 // #define DEBUG_SEQ_NUM
 
-constexpr int MAX_DRAIN_ROUNDS = 200;
+// A drain round is stalled if no process raised a target and the drain cannot
+// end.  The drain hangs if, for this many stalled rounds in a row, no
+// application thread runs outside MPI and no blocking MPI call returns.  Then
+// each process that waits at a collective call gets a pass.
+constexpr int HANG_ROUNDS = 2;
+// After a stall this long in which no process ran below its targets, the
+// waiting processes get a pass even if the drain does not hang: a process that
+// has reached its targets may run for a long time without being part of the
+// stall.
+constexpr double STALL_PASS_SECONDS = 1.0;
+// After n stalled rounds in a row, a round sleeps 2^n microseconds, but at
+// most this long.  This bounds the requests to the coordinator in a long stall.
+constexpr unsigned STALLED_ROUND_SLEEP_MAX_US = 5000;
+
+// The bits of a process's state in a drain round.  The KVDB ORs them over the
+// processes.
+// The process is in a critical section: in a collective call.
+constexpr int64_t STATE_IN_CRITICAL_SECTION = 1;
+// An application thread runs outside MPI, and the process has reached its
+// targets.
+constexpr int64_t STATE_RUNNING = 2;
+// An application thread runs outside MPI, and the process has not reached its
+// targets.
+constexpr int64_t STATE_RUNNING_BEHIND = 4;
+// A blocking MPI call returned since the previous round.
+constexpr int64_t STATE_RETURNED = 8;
 
 extern "C" int MPI_Iprobe_internal(int source, int tag, MPI_Comm comm,
                                    int *flag, MPI_Status *status);
@@ -41,14 +68,26 @@ pthread_mutex_t seq_num_lock;
 // points to its clock.
 static std::unordered_map<uint64_t, comm_clock> clocks;
 // The gids of the clocks whose targets this process raised in the current
-// drain attempt.  The next drain round uploads their sequence numbers.
+// drain.  The next drain round uploads their sequence numbers.
 static std::vector<uint64_t> raised_clocks;
-// True if this process added a clock in the current drain attempt, after the
-// attempt shared the sequence numbers.
+// True if this process added a clock in the current drain, after the drain
+// shared the sequence numbers.
 static bool added_clock;
 // Counts the downloads of targets.  A process that waits for a drain checks its
 // targets again only after one.
 static unsigned long targets_version;
+// True while this process holds a pass.  A pass lets the process start one
+// collective call after it has reached all its targets.
+static bool has_pass;
+// The number of application threads in wait_while_targets_reached().
+static int threads_waiting;
+// The number of application threads in a blocking point-to-point call,
+// MPI_Wait, MPI_Waitany, MPI_Probe or MPI_Finalize (begin_wait_in_mpi()).
+static int threads_waiting_in_mpi;
+// Counts the returns from those calls and from collective calls.
+static unsigned long mpi_wait_returns;
+// True once an application thread of this process has begun MPI_Finalize.
+static bool finalize_begun;
 
 // A communicator that this process freed.  Its real free waits for its
 // MPI_Comm_free barrier: an MPI_Ibarrier that each member starts on the
@@ -117,22 +156,25 @@ progress_mpi()
                       &status);
 }
 
-// Waits while a drain attempt runs and this process has reached all its
-// targets.  Call it under seq_num_lock.  Only a download of targets, or the
-// end of the attempt, can end the wait.  So it checks the targets again only
-// after a download, and spins without the lock until then.
+// Waits while a drain runs, this process has reached all its targets, and it
+// holds no pass.  Call it under seq_num_lock.  Only a download of targets, a
+// pass, or the end of the checkpoint can end the wait.  So it checks again
+// only after one of them, and spins without the lock until then.
 static void
 wait_while_targets_reached()
 {
-  while (ckpt_pending && check_seq_nums()) {
+  threads_waiting++;
+  while (ckpt_pending && check_seq_nums() && !has_pass) {
     unsigned long version = targets_version;
     pthread_mutex_unlock(&seq_num_lock);
     do {
       progress_mpi();
     } while (ckpt_pending &&
-             __atomic_load_n(&targets_version, __ATOMIC_RELAXED) == version);
+             __atomic_load_n(&targets_version, __ATOMIC_RELAXED) == version &&
+             !__atomic_load_n(&has_pass, __ATOMIC_RELAXED));
     pthread_mutex_lock(&seq_num_lock);
   }
+  threads_waiting--;
 }
 
 void
@@ -146,6 +188,8 @@ begin_critical_section(MPI_Comm comm, bool counted)
   // sequence numbers under this lock.
   pthread_mutex_lock(&seq_num_lock);
   wait_while_targets_reached();
+  // The call uses up the pass, if any.
+  __atomic_store_n(&has_pass, false, __ATOMIC_RELAXED);
   current_phase = IN_CS;
   if (desc == NULL) {
     pthread_mutex_unlock(&seq_num_lock);
@@ -172,12 +216,11 @@ void commit_begin(MPI_Comm comm) {
 }
 
 void commit_finish(MPI_Comm comm) {
+  // Only the start of a collective call waits for a drain.  After the call,
+  // the process may have to send a message that another process needs to
+  // reach its targets.
   current_phase = IS_READY;
-  if (ckpt_pending) {
-    pthread_mutex_lock(&seq_num_lock);
-    wait_while_targets_reached();
-    pthread_mutex_unlock(&seq_num_lock);
-  }
+  __atomic_add_fetch(&mpi_wait_returns, 1, __ATOMIC_RELAXED);
   // Each collective call frees the communicators whose MPI_Comm_free barriers
   // completed, also on a process that frees no more communicators.
   if (!pending_frees.empty()) {
@@ -185,6 +228,41 @@ void commit_finish(MPI_Comm comm) {
     test_comm_free_barriers();
     LOWER_HALF_ENABLE_CKPT();
   }
+}
+
+void
+begin_wait_in_mpi()
+{
+  __atomic_add_fetch(&threads_waiting_in_mpi, 1, __ATOMIC_RELAXED);
+}
+
+void
+end_wait_in_mpi()
+{
+  __atomic_sub_fetch(&threads_waiting_in_mpi, 1, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&mpi_wait_returns, 1, __ATOMIC_RELAXED);
+}
+
+void
+begin_finalize()
+{
+  // drain_mpi_collective() sets ckpt_pending under this lock.  So no drain
+  // starts between the last check and the entry.
+  begin_wait_in_mpi();
+  pthread_mutex_lock(&seq_num_lock);
+  while (ckpt_pending) {
+    pthread_mutex_unlock(&seq_num_lock);
+    do {
+      progress_mpi();
+    } while (ckpt_pending);
+    pthread_mutex_lock(&seq_num_lock);
+  }
+  end_wait_in_mpi();
+  finalize_begun = true;
+  // The lower half is open while no checkpoint is pending, so this entry does
+  // not wait.
+  LOWER_HALF_DISABLE_CKPT();
+  pthread_mutex_unlock(&seq_num_lock);
 }
 
 // Uploads 'seq', the sequence number of the clock 'gid', to the KVDB 'db',
@@ -208,7 +286,7 @@ upload_seq_num(const char *db)
 
 // Sets the target of each clock to its value in the KVDB 'db'.  A clock keeps
 // its target if the KVDB has no value for it.  That is so for a clock that no
-// process had at the start of the attempt and whose target no process raised.
+// process had at the start of the drain and whose target no process raised.
 void
 download_targets(const char *db)
 {
@@ -359,67 +437,91 @@ complete_comm_free_barriers()
   pending_frees.clear();
 }
 
-// Writes the KVDB name "/plugin/MANA/<what>-<start>-<generation>" to buf,
-// with "-<attempt>" appended if attempt >= 0: <start> is when the computation
-// started, and <generation> is the checkpoint's.  The coordinator keeps its
-// KVDB across checkpoints, and across computations, until a restart, so each
-// checkpoint needs names of its own.  Every rank has both values from the
-// coordinator before DMTCP_EVENT_PRESUSPEND.  Fails if the name is longer
-// than 63 characters, where DMTCP would truncate it.
+// Writes the KVDB name "/plugin/MANA/<what>-<start>-<generation>" to buf:
+// <start> is when the computation started, and <generation> is the
+// checkpoint's.  The coordinator keeps its KVDB across checkpoints, and across
+// computations, until a restart, so each checkpoint needs names of its own.
+// Every rank has both values from the coordinator before
+// DMTCP_EVENT_PRESUSPEND.  Fails if the name is longer than 63 characters,
+// where DMTCP would truncate it.
 void
-ckpt_kvdb_name(char *buf, size_t size, const char *what, int attempt)
+ckpt_kvdb_name(char *buf, size_t size, const char *what)
 {
   DmtcpUniqueProcessId id = dmtcp_get_computation_id();
   unsigned long long start = id._time;
   unsigned int generation = id._computation_generation;
-  int n = attempt < 0
-    ? snprintf(buf, size, "/plugin/MANA/%s-%llx-%u", what, start, generation)
-    : snprintf(buf, size, "/plugin/MANA/%s-%llx-%u-%06d", what, start,
-               generation, attempt);
+  int n =
+    snprintf(buf, size, "/plugin/MANA/%s-%llx-%u", what, start, generation);
   // DMTCP silently truncates a KVDB name at 63 characters (kvdbId).
   ASSERT(n > 0 && n < 64 && (size_t)n < size, "KVDB name too long: {}", buf);
 }
 
-void
-share_seq_nums(int attemptId)
+// Shares the sequence numbers.  Returns the number of ranks that can take part
+// in the checkpoint: a rank that has begun MPI_Finalize cannot.  A rank that
+// has exited after MPI_Finalize is not counted either, since DMTCP's barrier
+// waits only for the processes that remain.  'first' is an OUT parameter: it
+// is true on the first rank counted.
+static int64_t
+share_seq_nums(bool *first)
 {
   char db[64] = { 0 };
-  char barrier[64] = { 0 };
-  ckpt_kvdb_name(db, sizeof(db), "comm-seq-max", attemptId);
-  snprintf(barrier, 63, "MANA-SHARE-SEQ-NUM-%06d", attemptId);
+  char ranks_id[64] = { 0 };
+  ckpt_kvdb_name(db, sizeof(db), "comm-seq-max");
+  ckpt_kvdb_name(ranks_id, sizeof(ranks_id), "CKPT-RANKS");
 
   upload_seq_num(db);
-  dmtcp_global_barrier(barrier);
+  int64_t before = -1;
+  if (!finalize_begun) {
+    ASSERT(dmtcp::kvdb::request64(KVDBRequest::INCRBY, ranks_id, "ranks", 1,
+                                  &before) == KVDBResponse::SUCCESS,
+           "db={}", ranks_id);
+  }
+  *first = before == 0;
+  dmtcp_global_barrier("MANA-SHARE-SEQ-NUM");
   download_targets(db);
+  int64_t ranks = 0;
+  KVDBResponse rc = dmtcp::kvdb::get64(ranks_id, "ranks", &ranks);
+  ASSERT(rc == KVDBResponse::SUCCESS || rc == KVDBResponse::KEY_NOT_FOUND,
+         "db={} rc={}", ranks_id, rc);
+  return ranks;
 }
 
-static bool
-try_drain_mpi_collective(int attemptId)
+// Runs the rounds of the drain until every process has reached its targets,
+// no process is in a critical section, no process raised a target in the
+// round, and no process holds a pass.
+static void
+run_drain_rounds()
 {
   int round_num = 0;
   int64_t num_converged = 0;
-  int64_t in_cs = 0;
+  int64_t states = 0;
   int64_t raised = 0;
   char db[64] = { 0 };
-  ckpt_kvdb_name(db, sizeof(db), "comm-seq-max", attemptId);
+  ckpt_kvdb_name(db, sizeof(db), "comm-seq-max");
 
-  // The attempt fails after MAX_DRAIN_ROUNDS rounds in a row in which no
-  // process raised a target.  The other members see a raised target only in
-  // the next round, so a chain of raises takes one round for each raise.
-  int rounds_without_raise = 0;
-  while (rounds_without_raise < MAX_DRAIN_ROUNDS) {
+  // The other members see a raised target only in the next round, so a chain
+  // of raises takes one round for each raise.  Therefore, only a round without
+  // a raise counts as stalled.
+  int stalled_rounds = 0;
+  // The stalled rounds in a row in which the drain hung.
+  int hang_rounds = 0;
+  // When the stall began, or when the last passes were given.
+  double stall_start = 0;
+  unsigned long last_returns =
+    __atomic_load_n(&mpi_wait_returns, __ATOMIC_RELAXED);
+  while (true) {
     char key[64] = { 0 };
     char barrier_id[64] = { 0 };
-    char cs_id[64] = { 0 };
+    char state_id[64] = { 0 };
     char converge_id[64] = { 0 };
     char raised_id[64] = { 0 };
     char list_id[64] = { 0 };
 
-    ckpt_kvdb_name(cs_id, sizeof(cs_id), "CRITICAL-SECTION", attemptId);
-    ckpt_kvdb_name(converge_id, sizeof(converge_id), "CONVERGE", attemptId);
-    ckpt_kvdb_name(raised_id, sizeof(raised_id), "TARGETS-RAISED", attemptId);
-    ckpt_kvdb_name(list_id, sizeof(list_id), "RAISED-GIDS", attemptId);
-    snprintf(barrier_id, 63, "MANA-PRESUSPEND-%06d-%06d", attemptId, round_num);
+    ckpt_kvdb_name(state_id, sizeof(state_id), "STATE");
+    ckpt_kvdb_name(converge_id, sizeof(converge_id), "CONVERGE");
+    ckpt_kvdb_name(raised_id, sizeof(raised_id), "TARGETS-RAISED");
+    ckpt_kvdb_name(list_id, sizeof(list_id), "RAISED-GIDS");
+    snprintf(barrier_id, 63, "MANA-PRESUSPEND-%06d", round_num);
     snprintf(key, 63, "round-%06d", round_num);
 
     // An application thread can raise a target, add a clock or erase a clock
@@ -435,77 +537,138 @@ try_drain_mpi_collective(int attemptId)
     }
     upload_raised_targets(db, list_id, raised_id, key);
     int target_reached = check_seq_nums();
+    // A process that holds a pass will start a collective call.  So it does
+    // not count as converged, and the drain cannot end yet.
+    int converged_here = target_reached && !has_pass;
+    // An application thread waits at a collective call that this process may
+    // not start.
+    bool waits_for_pass = threads_waiting > 0 && converged_here;
     int cs = current_phase == IN_CS;
+    // The application thread is in none of the places where it waits: a
+    // critical section, a collective call that it may not start, or a
+    // blocking MPI call.
+    bool running =
+      !cs && threads_waiting == 0 &&
+      __atomic_load_n(&threads_waiting_in_mpi, __ATOMIC_RELAXED) == 0;
     pthread_mutex_unlock(&seq_num_lock);
+    unsigned long returns =
+      __atomic_load_n(&mpi_wait_returns, __ATOMIC_RELAXED);
+    int64_t state = (cs ? STATE_IN_CRITICAL_SECTION : 0) |
+                    (running && target_reached ? STATE_RUNNING : 0) |
+                    (running && !target_reached ? STATE_RUNNING_BEHIND : 0) |
+                    (returns != last_returns ? STATE_RETURNED : 0);
+    last_returns = returns;
 
     ASSERT(dmtcp::kvdb::request64(KVDBRequest::INCRBY, converge_id, key,
-                                  target_reached) == KVDBResponse::SUCCESS,
+                                  converged_here) == KVDBResponse::SUCCESS,
            "db={} key={}", converge_id, key);
-    ASSERT(dmtcp::kvdb::request64(KVDBRequest::OR, cs_id, key, cs) ==
+    ASSERT(dmtcp::kvdb::request64(KVDBRequest::OR, state_id, key, state) ==
              KVDBResponse::SUCCESS,
-           "db={} key={}", cs_id, key);
+           "db={} key={}", state_id, key);
 
     dmtcp_global_barrier(barrier_id);
 
     ASSERT(dmtcp::kvdb::get64(converge_id, key, &num_converged) ==
              KVDBResponse::SUCCESS,
            "db={} key={}", converge_id, key);
-    ASSERT(dmtcp::kvdb::get64(cs_id, key, &in_cs) == KVDBResponse::SUCCESS,
-           "db={} key={}", cs_id, key);
+    ASSERT(dmtcp::kvdb::get64(state_id, key, &states) ==
+             KVDBResponse::SUCCESS,
+           "db={} key={}", state_id, key);
     ASSERT(dmtcp::kvdb::get64(raised_id, key, &raised) ==
              KVDBResponse::SUCCESS,
            "db={} key={}", raised_id, key);
 
     // A process that reached its targets in this round can pass a target only
-    // after its targets rise.  Its targets rise only in the download below.
-    // So if no process raised a target, the drain ends.
-    if (in_cs == 0 && num_converged == g_world_size && raised == 0) {
-      return true;
+    // after its targets rise or it gets a pass.  Both happen only below.  So
+    // if no process raised a target, the drain ends.
+    if (!(states & STATE_IN_CRITICAL_SECTION) &&
+        num_converged == g_world_size && raised == 0) {
+      return;
     }
     if (raised > 0) {
       pthread_mutex_lock(&seq_num_lock);
       download_raised_targets(db, list_id, key, raised);
       pthread_mutex_unlock(&seq_num_lock);
-      rounds_without_raise = 0;
+      stalled_rounds = 0;
+      hang_rounds = 0;
     } else {
-      rounds_without_raise++;
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+      if (stalled_rounds == 0) {
+        stall_start = now;
+      }
+      stalled_rounds++;
+      // A stalled drain may wait for a process that is late.  However, it may
+      // also wait for a message that a waiting process sends only after its
+      // next collective call.  The drain then hangs: no application thread
+      // can move.  Every process reads the same states, so all count the
+      // same hang rounds.
+      if (states & (STATE_RUNNING | STATE_RUNNING_BEHIND | STATE_RETURNED)) {
+        hang_rounds = 0;
+      } else {
+        hang_rounds++;
+      }
+      // A process that runs below its targets is late.  The drain must wait
+      // for it anyway.  A pass would not end the drain sooner, and the late
+      // process might then have to run further, to a call that the pass let
+      // another process start.  So the timeout counts only while no such
+      // process runs.
+      if (states & STATE_RUNNING_BEHIND) {
+        stall_start = now;
+      }
+      // A pass lets a waiting process start its collective call.  The process
+      // still waits as it did at the upload, since only a download or a pass
+      // ends the wait.  The timeout follows the clock of each process, so the
+      // processes may give their passes in different rounds.
+      if (hang_rounds >= HANG_ROUNDS ||
+          now - stall_start >= STALL_PASS_SECONDS) {
+        if (waits_for_pass) {
+          pthread_mutex_lock(&seq_num_lock);
+          __atomic_store_n(&has_pass, true, __ATOMIC_RELAXED);
+          pthread_mutex_unlock(&seq_num_lock);
+        }
+        hang_rounds = 0;
+        stall_start = now;
+      }
+      usleep(std::min(STALLED_ROUND_SLEEP_MAX_US,
+                      1u << std::min(stalled_rounds, 16)));
     }
 
     round_num++;
   }
-
-  return false;
 }
 
-void
+bool
 drain_mpi_collective()
 {
-  int attemptId = 0;
-
-  while (true) {
-    // Publish our seq_num to kvdb.
-    pthread_mutex_lock(&seq_num_lock);
-    ckpt_pending = true;
-    raised_clocks.clear();
-    added_clock = false;
-    share_seq_nums(attemptId);
-    pthread_mutex_unlock(&seq_num_lock);
-
-    if (try_drain_mpi_collective(attemptId)) {
-      return;
-    }
-
-    // We couldn't drain the collective.  Let's try again after sleeping for a
-    // second. We set ckpt_pending to false to allow the user threads to
-    // continue for a bit.
-    pthread_mutex_lock(&seq_num_lock);
+  bool first;
+  // Publish our seq_num to kvdb.
+  pthread_mutex_lock(&seq_num_lock);
+  ckpt_pending = true;
+  raised_clocks.clear();
+  added_clock = false;
+  __atomic_store_n(&has_pass, false, __ATOMIC_RELAXED);
+  int64_t ranks = share_seq_nums(&first);
+  // A rank that has begun MPI_Finalize cannot take part in the checkpoint.
+  // After the barrier of share_seq_nums(), no rank can begin it.  So all ranks
+  // see the same count.
+  bool all_ranks = ranks == g_world_size;
+  if (!all_ranks) {
     ckpt_pending = false;
-    pthread_mutex_unlock(&seq_num_lock);
-
-    sleep(1);
-
-    attemptId++;
   }
+  pthread_mutex_unlock(&seq_num_lock);
+
+  if (!all_ranks) {
+    if (first) {
+      fprintf(stderr, "MANA: a rank has called MPI_Finalize or exited, so "
+              "this checkpoint cannot be taken.  The job continues without "
+              "it.\n");
+    }
+    return false;
+  }
+  run_drain_rounds();
+  return true;
 }
 
 // Completes the pending non-blocking collectives with MPI_Test.  Call it

@@ -28,6 +28,7 @@
 
 #include "mpi_plugin.h"
 #include "p2p_drain.h"
+#include "seq_num.h"
 #include "jfilesystem.h"
 #include "protectedfds.h"
 #include "mpi_nextfunc.h"
@@ -93,11 +94,13 @@ int PMPI_Send(const void *buf, int count, MPI_Datatype datatype,
   }
   MPI_Comm realComm = get_real_id((mana_mpi_handle){.comm = comm}).comm;
   MPI_Datatype realType = get_real_id((mana_mpi_handle){.datatype = datatype}).datatype;
+  begin_wait_in_mpi();
   lower_half_blocking_call_begin();
   JUMP_TO_LOWER_HALF(lh_info->fsaddr);
   retval = NEXT_FUNC(Send)(buf, count, realType, dest, tag, realComm);
   RETURN_TO_UPPER_HALF();
   lower_half_blocking_call_end();
+  end_wait_in_mpi();
   LOWER_HALF_ENABLE_CKPT();
   return retval;
 }
@@ -175,11 +178,13 @@ int PMPI_Rsend(const void* ibuf, int count,
   }
   MPI_Comm realComm = get_real_id((mana_mpi_handle){.comm = comm}).comm;
   MPI_Datatype realType = get_real_id((mana_mpi_handle){.datatype = datatype}).datatype;
+  begin_wait_in_mpi();
   lower_half_blocking_call_begin();
   JUMP_TO_LOWER_HALF(lh_info->fsaddr);
   retval = NEXT_FUNC(Rsend)(ibuf, count, realType, dest, tag, realComm);
   RETURN_TO_UPPER_HALF();
   lower_half_blocking_call_end();
+  end_wait_in_mpi();
   LOWER_HALF_ENABLE_CKPT();
   return retval;
 }
@@ -323,12 +328,14 @@ retry:
   MPI_Status local_status;
   MPI_Comm realComm = get_real_id((mana_mpi_handle){.comm = comm}).comm;
   MPI_Datatype realType = get_real_id((mana_mpi_handle){.datatype = datatype}).datatype;
+  begin_wait_in_mpi();
   lower_half_blocking_call_begin();
   JUMP_TO_LOWER_HALF(lh_info->fsaddr);
   retval = NEXT_FUNC(Recv)(buf, count, realType, source, tag, realComm,
                            &local_status);
   RETURN_TO_UPPER_HALF();
   lower_half_blocking_call_end();
+  end_wait_in_mpi();
   bool dummy = p2p_dummy_phase;
   if (dummy) {
     // Do NOT increment local_recv_messages (the dummy bypassed the

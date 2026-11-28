@@ -687,9 +687,9 @@ int PMPI_Comm_create_group(MPI_Comm comm,
 {
   // Only the members of 'group' call this function.  So the clock of 'comm'
   // must not count the call, and no clock shows that a member is in it.
-  // During a drain attempt, a member that has reached its targets waits here,
-  // even if another member is already in the call.  The attempt then fails.
-  // The member enters the call in the 1 s pause before the next attempt.
+  // During a drain, a member that has reached its targets waits here, even if
+  // another member is already in the call.  The drain then stalls until the
+  // member gets a pass (see run_drain_rounds() in seq_num.cpp).
   begin_critical_section(comm, false);
   LOWER_HALF_DISABLE_CKPT();
   uint64_t seed = group_child_gid_seed(comm, group, tag);

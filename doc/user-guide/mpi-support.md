@@ -87,7 +87,9 @@ If your program needs one of these features, please open an issue at
 - **Restart with the same job configuration.** Use the same number of ranks
   and the same MPI library as the original job.
 - **No checkpoint after `MPI_Finalize`.** After a rank calls `MPI_Finalize`,
-  MANA does not checkpoint the job.
+  MANA does not checkpoint the job. If you request a checkpoint then, MANA
+  prints a message, and the job runs to its end without the checkpoint. The
+  coordinator refuses later checkpoints of the job.
 - **A checkpoint can wait for a late rank.** Before a checkpoint, each
   collective call that started must complete on all ranks of its
   communicator. If one rank is late to a collective, the checkpoint waits

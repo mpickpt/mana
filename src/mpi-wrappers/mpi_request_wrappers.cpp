@@ -31,6 +31,7 @@
 #include "protectedfds.h"
 
 #include "p2p_drain.h"
+#include "seq_num.h"
 #include "mpi_plugin.h"
 #include "mpi_nextfunc.h"
 #include "virtual_id.h"
@@ -260,6 +261,7 @@ int PMPI_Waitany(int count, MPI_Request *array_of_requests,
   for (int i = 0; i < count; i++) {
     was_null[i] = local_array_of_requests[i] == MPI_REQUEST_NULL ? 1 : 0;
   }
+  begin_wait_in_mpi();
   while (1) {
     for (int i = 0; i < count; i++) {
       if (local_array_of_requests[i] == MPI_REQUEST_NULL) {
@@ -267,6 +269,7 @@ int PMPI_Waitany(int count, MPI_Request *array_of_requests,
           continue;
         } else {
           *local_index = i;
+          end_wait_in_mpi();
           return retval;
         }
       }
@@ -276,6 +279,7 @@ int PMPI_Waitany(int count, MPI_Request *array_of_requests,
                                  local_status, false);
       if (retval != MPI_SUCCESS) {
         LOWER_HALF_ENABLE_CKPT();
+        end_wait_in_mpi();
         return retval;
       }
       if (flag) {
@@ -286,6 +290,7 @@ int PMPI_Waitany(int count, MPI_Request *array_of_requests,
         } else if (*request == MPI_REQUEST_NULL) {
           if (!was_null[i]) {
             *local_index = i;
+            end_wait_in_mpi();
             return retval;
           }
         }
@@ -298,12 +303,14 @@ int PMPI_Waitany(int count, MPI_Request *array_of_requests,
         *local_index = i;
 
         LOWER_HALF_ENABLE_CKPT();
+        end_wait_in_mpi();
         return retval;
       }
 
       LOWER_HALF_ENABLE_CKPT();
     }
     if (all_null) {
+      end_wait_in_mpi();
       return retval;
     }
   }
@@ -329,6 +336,7 @@ int PMPI_Wait(MPI_Request *request, MPI_Status *status)
   }
   // Translate the virtual request on every pass: a checkpoint's P2P drain
   // or a restart can change the real request while we poll.
+  begin_wait_in_mpi();
   while (!flag) {
     LOWER_HALF_DISABLE_CKPT();
     retval = MPI_Test_internal(request, &flag, statusPtr, false);
@@ -347,6 +355,7 @@ int PMPI_Wait(MPI_Request *request, MPI_Status *status)
     }
     LOWER_HALF_ENABLE_CKPT();
   }
+  end_wait_in_mpi();
   return retval;
 }
 
@@ -355,9 +364,11 @@ int PMPI_Probe(int source, int tag, MPI_Comm comm, MPI_Status *status)
 {
   int retval;
   int flag = 0;
+  begin_wait_in_mpi();
   while (!flag) {
     retval = MPI_Iprobe(source, tag, comm, &flag, status);
   }
+  end_wait_in_mpi();
   return retval;
 }
 

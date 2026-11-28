@@ -881,7 +881,15 @@ mpi_plugin_event_hook(DmtcpEvent_t event, DmtcpEventData_t *data)
       mana_state = CKPT_COLLECTIVE;
       // preSuspendBarrier() will send coord response and get worker state.
       // FIXME:  See commant at: dmtcpplugin.cpp:'case DMTCP_EVENT_PRESUSPEND'
-      drain_mpi_collective();
+      if (!drain_mpi_collective()) {
+        // A rank has begun MPI_Finalize, so this checkpoint cannot be taken.
+        // DMTCP cannot cancel a checkpoint.  So the application threads run
+        // on, and this thread waits until the process exits.
+        mana_state = RUNNING;
+        while (true) {
+          pause();
+        }
+      }
       // From here on, the checkpoint thread calls MPI.  With
       // MANA_P2P_WAIT=polling, no thread waits in the lower half for the
       // drain, so close it now (the lower half runs as MPI_THREAD_SINGLE).  In

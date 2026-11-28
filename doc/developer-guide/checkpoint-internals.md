@@ -110,16 +110,22 @@ KVDB, which keeps the maximum. The maximum becomes the `target` of the
 communicator on all members. Then the ranks run again, with these rules:
 
 - A rank whose clocks all reached their targets waits at its next collective
-  call. It does not start that call.
+  call. It does not start that call, unless it holds a pass (see
+  [Passes](#passes)).
 - A rank with a clock below its target continues. It makes more collective
   calls until it reaches its targets.
 - If a rank passes a target (because it calls a collective on a different
   communicator to reach its own targets), it raises that target. The next
   round of the drain sends the new target to the other members.
 
+Only the start of a collective call waits for the drain. The return from a
+collective call, point-to-point calls and `MPI_Wait` never wait. The exception
+is `MPI_Finalize`: it waits until a pending checkpoint ends, since a rank that
+has called it can no longer be checkpointed.
+
 The drain runs in rounds. Each round ends with a DMTCP barrier. The drain ends
-when all ranks reached their targets, no rank is in a collective call, and no
-rank raised a target in the round.
+when all ranks reached their targets, no rank is in a collective call, no rank
+raised a target in the round, and no rank holds a pass.
 
 ### An example
 
@@ -136,13 +142,32 @@ and they compute.
 4. Each rank waits before its next collective call. All clocks reached their
    targets, and no rank is in a collective call. The drain ends.
 
-### Retry
+### Passes
 
-An attempt of the drain can fail. For example, a rank can compute for a long
-time before it reaches its target. After 200 rounds in which no rank raised a
-target, the attempt ends. The ranks then run freely for one second, and a new
-attempt starts. Therefore, a late rank delays the checkpoint, but it does not
-stop it.
+A round is *stalled* if no rank raised a target, and the drain cannot end.
+Often, a late rank stalls the drain. For example, a rank can compute for a
+long time before it reaches its target. The drain then waits for it. However,
+a rank below its target can also wait in `MPI_Recv` for a message that a
+waiting rank sends only after its next collective call. Such a drain would
+never end.
+
+A *pass* lets a rank that waits at a collective call start that call. The call
+raises a target, and the drain goes on. However, a pass also makes the drain
+run further, since the other members must make the call too. So the drain
+gives passes only when it hangs. In each round, each rank reports whether its
+application thread runs outside MPI, and whether a blocking MPI call returned
+since the last round. The blocking calls are the collective calls,
+`MPI_Send`, `MPI_Recv` and their variants, `MPI_Wait`, `MPI_Waitany`,
+`MPI_Probe` and `MPI_Finalize`. If no rank runs and no call returns for two
+stalled rounds in a row, no rank can move. Then each rank that waits at a
+collective call gets a pass.
+
+A rank that has reached its targets can run for a long time without being
+part of the stall. So after a stall of 1 s, the waiting ranks get a pass even
+if such a rank runs. A rank that runs below its targets is late, and the drain
+must wait for it anyway. While one runs, the drain gives no pass. During a
+stall, the rounds slow down to at most one every 5 ms, so that a long stall
+does not load the coordinator.
 
 ### Non-blocking collectives
 
@@ -159,6 +184,18 @@ communicator does not free the real communicator at once. It starts an
 `MPI_Ibarrier` on it, and frees it when the barrier completes. Thus, no member
 frees the real communicator while another member can still use it in the
 drain.
+
+### MPI_Finalize
+
+A rank that has called `MPI_Finalize` cannot take part in a checkpoint.
+Therefore, `MPI_Finalize` waits while a checkpoint is pending. However, a
+checkpoint can start after a rank has called `MPI_Finalize`, or after it has
+exited. When the ranks share their sequence numbers, each rank that has not
+called `MPI_Finalize` counts itself in the KVDB. An exited rank does not count
+itself, and DMTCP's barrier does not wait for it. If the count is smaller than
+the number of ranks, all ranks give up the checkpoint, and the application
+runs to its end. DMTCP cannot cancel a checkpoint, so the checkpoint threads
+wait until their processes exit.
 
 ## The P2P drain
 
