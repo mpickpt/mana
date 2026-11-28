@@ -118,8 +118,10 @@ communicator on all members. Then the ranks run again, with these rules:
   communicator to reach its own targets), it raises that target. The next
   round of the drain sends the new target to the other members.
 
-Only the start of a collective call waits. The return from a collective call,
-point-to-point calls and `MPI_Wait` never wait for the drain.
+Only the start of a collective call waits for the drain. The return from a
+collective call, point-to-point calls and `MPI_Wait` never wait. The exception
+is `MPI_Finalize`: it waits until a pending checkpoint ends, since a rank that
+has called it can no longer be checkpointed.
 
 The drain runs in rounds. Each round ends with a DMTCP barrier. The drain ends
 when all ranks reached their targets, no rank is in a collective call, no rank
@@ -155,10 +157,10 @@ run further, since the other members must make the call too. So the drain
 gives passes only when it hangs. In each round, each rank reports whether its
 application thread runs outside MPI, and whether a blocking MPI call returned
 since the last round. The blocking calls are the collective calls,
-`MPI_Send`, `MPI_Recv` and their variants, `MPI_Wait`, `MPI_Waitany` and
-`MPI_Probe`. If no rank runs and no call returns for two stalled rounds in a
-row, no rank can move. Then each rank that waits at a collective call gets a
-pass.
+`MPI_Send`, `MPI_Recv` and their variants, `MPI_Wait`, `MPI_Waitany`,
+`MPI_Probe` and `MPI_Finalize`. If no rank runs and no call returns for two
+stalled rounds in a row, no rank can move. Then each rank that waits at a
+collective call gets a pass.
 
 A rank that has reached its targets can run for a long time without being
 part of the stall. So after a stall of 1 s, the waiting ranks get a pass even

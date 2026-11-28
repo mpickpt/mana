@@ -82,7 +82,7 @@ static bool has_pass;
 // The number of application threads in wait_while_targets_reached().
 static int threads_waiting;
 // The number of application threads in a blocking point-to-point call,
-// MPI_Wait, MPI_Waitany or MPI_Probe (begin_wait_in_mpi()).
+// MPI_Wait, MPI_Waitany, MPI_Probe or MPI_Finalize (begin_wait_in_mpi()).
 static int threads_waiting_in_mpi;
 // Counts the returns from those calls and from collective calls.
 static unsigned long mpi_wait_returns;
@@ -239,6 +239,27 @@ end_wait_in_mpi()
 {
   __atomic_sub_fetch(&threads_waiting_in_mpi, 1, __ATOMIC_RELAXED);
   __atomic_add_fetch(&mpi_wait_returns, 1, __ATOMIC_RELAXED);
+}
+
+void
+begin_finalize()
+{
+  // drain_mpi_collective() sets ckpt_pending under this lock.  So no drain
+  // starts between the last check and the entry.
+  begin_wait_in_mpi();
+  pthread_mutex_lock(&seq_num_lock);
+  while (ckpt_pending) {
+    pthread_mutex_unlock(&seq_num_lock);
+    do {
+      progress_mpi();
+    } while (ckpt_pending);
+    pthread_mutex_lock(&seq_num_lock);
+  }
+  end_wait_in_mpi();
+  // The lower half is open while no checkpoint is pending, so this entry does
+  // not wait.
+  LOWER_HALF_DISABLE_CKPT();
+  pthread_mutex_unlock(&seq_num_lock);
 }
 
 // Uploads 'seq', the sequence number of the clock 'gid', to the KVDB 'db',

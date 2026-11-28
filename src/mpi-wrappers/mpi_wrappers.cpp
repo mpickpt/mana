@@ -195,7 +195,11 @@ int PMPI_Finalize(void)
    *      `rank = 0` process, `interval` based checkpointing can create 
    *      corrupt ckpt_images, which give segmentation fault on restart.
    */
-  LOWER_HALF_DISABLE_CKPT();
+  // A process that has called MPI_Finalize can no longer take part in a
+  // checkpoint.  So MPI_Finalize waits until a pending checkpoint ends.
+  // Unlike a collective call, it never gets a pass, since no process waits
+  // for a message that this one sends after MPI_Finalize.
+  begin_finalize();
   // MPI_Finalize requires that no request is pending.
   complete_comm_free_barriers();
   JUMP_TO_LOWER_HALF(lh_info->fsaddr);

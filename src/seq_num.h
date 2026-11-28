@@ -22,11 +22,15 @@ void commit_begin(MPI_Comm comm);
 void begin_critical_section(MPI_Comm comm, bool counted);
 void commit_finish(MPI_Comm comm);
 // Mark that the calling application thread begins or ends a wait in a
-// blocking point-to-point call, MPI_Wait, MPI_Waitany or MPI_Probe.  A drain
-// round reports whether an application thread runs outside MPI, and whether
-// such a call returned since the previous round.
+// blocking point-to-point call, MPI_Wait, MPI_Waitany, MPI_Probe or
+// MPI_Finalize.  A drain round reports whether an application thread runs
+// outside MPI, and whether such a call returned since the previous round.
 void begin_wait_in_mpi();
 void end_wait_in_mpi();
+// Waits while a checkpoint is pending.  Then it enters the lower half
+// (LOWER_HALF_DISABLE_CKPT()) for MPI_Finalize.  A drain cannot start in
+// between.
+void begin_finalize();
 
 void drain_mpi_collective();
 void ckpt_kvdb_name(char *buf, size_t size, const char *what);
