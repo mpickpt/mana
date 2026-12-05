@@ -276,7 +276,12 @@ int main(int argc, char *argv[], char *envp[]) {
     assert(0);
   } else {
     // LAUNCH MODE:
-    sbrk(HEAP_SLACK_SIZE);
+    // Without this room, the launch still works, but a restart may later
+    // fail in restore_heap_break().  So warn and go on.
+    if (sbrk(HEAP_SLACK_SIZE) == (void *)-1) {
+      fprintf(stderr, "MANA: cannot reserve %d MB of heap room for the "
+              "restart: %s\n", HEAP_SLACK_SIZE >> 20, strerror(errno));
+    }
     create_heap_guard_page();
     parse_launch_arguments(argc, argv, &cmd_argc, &cmd_argv);
     // set default loader address
