@@ -83,8 +83,6 @@
 // Address space only: the pages are not touched unless the restarted lower
 // half uses them.
 #define HEAP_SLACK_SIZE 0x10000000  // 256 MB
-// Room of earlier versions; reserved if HEAP_SLACK_SIZE is not allowed.
-#define HEAP_SLACK_MIN_SIZE 0x1000000  // 16 MB
 
 // Lower half initialization helper functions
 void set_addr_no_randomize(char *argv[]);
@@ -278,19 +276,12 @@ int main(int argc, char *argv[], char *envp[]) {
     assert(0);
   } else {
     // LAUNCH MODE:
-    // If a data limit does not allow HEAP_SLACK_SIZE, reserve at least the
-    // room of earlier versions.  Without any room the launch still works,
-    // but a restart may later fail in restore_heap_break().  So warn and go on.
+    // A restart needs this room (see restore_heap_break()).  Without it, the
+    // launch would work but a later restart could fail, so stop here.
     if (sbrk(HEAP_SLACK_SIZE) == (void *)-1) {
-      int err = errno;
-      if (sbrk(HEAP_SLACK_MIN_SIZE) != (void *)-1) {
-        fprintf(stderr, "MANA: cannot reserve %d MB of heap room for the "
-                "restart (%s); reserved %d MB\n", HEAP_SLACK_SIZE >> 20,
-                strerror(err), HEAP_SLACK_MIN_SIZE >> 20);
-      } else {
-        fprintf(stderr, "MANA: cannot reserve heap room for the restart: "
-                "%s\n", strerror(errno));
-      }
+      fprintf(stderr, "MANA: cannot reserve %d MB of heap room for the "
+              "restart: %s\n", HEAP_SLACK_SIZE >> 20, strerror(errno));
+      exit(1);
     }
     create_heap_guard_page();
     parse_launch_arguments(argc, argv, &cmd_argc, &cmd_argv);
